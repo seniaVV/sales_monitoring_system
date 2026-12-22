@@ -1,0 +1,54 @@
+name: Sales QA
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  portal:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: |
+          cp .env.example .env
+          pip install -r qa/requirements.txt chdb
+          python -m playwright install --with-deps chromium
+          docker compose config --quiet
+          docker compose up -d --wait postgres
+          docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" portal_qa'
+      - name: Portal tests on isolated database
+        run: |
+          export TEST_PG_DSN=$(docker compose exec -T postgres sh -c 'printf "postgresql://%s:%s@127.0.0.1:" "$POSTGRES_USER" "$POSTGRES_PASSWORD"')$(docker compose port postgres 5432 | cut -d: -f2)/portal_qa
+          python scripts/check.py --load
+      - name: Test summary
+        if: always()
+        run: |
+          if [ -f reports/summary.md ]; then cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Browser, real marts, Grafana and load
+        run: |
+          docker compose up -d --build portal-api grafana renderer ingest-api streaming-service airflow-scheduler
+          curl --retry 40 --retry-all-errors --retry-delay 3 --fail http://127.0.0.1:8100/health
+          export DEFAULT_ADMIN_EMAIL=$(grep '^DEFAULT_ADMIN_EMAIL=' .env | cut -d= -f2)
+          export DEFAULT_ADMIN_PASSWORD=$(grep '^DEFAULT_ADMIN_PASSWORD=' .env | cut -d= -f2)
+          curl --retry 30 --retry-all-errors --retry-delay 3 --fail http://127.0.0.1:8000/health
+          python qa/pipeline.py
+          docker compose exec -T airflow-scheduler airflow dags test sync_dimensions_daily
+          python qa/stack.py
+      - if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=30 viewer-init portal-api streaming-service
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portal-reports
+          path: |
+            reports/
+            load-result.json
+      - if: always()
+        run: docker compose down
